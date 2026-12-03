@@ -1,0 +1,41 @@
+# Whisper hallucinations. One regex per line, matched case-insensitively against a
+# sentence that has been lower-cased, trimmed of punctuation, with ё -> е.
+# Every removal is written to logs/dictation.log ("cleanup removed: ...") —
+# check there if real words start disappearing.
+
+[strong]
+# --- Russian: subtitle credits & YouTube outros
+.*субтитр(ы|ов)? (создавал|создал|сделал|делал|подготовил|подогнал|перевел|выполнил).*
+.*dima ?torzok.*
+.*редактор субтитров.*
+корректор [а-я]\.? ?[а-я]+.*
+.*amara\.?org.*
+продолжение следует
+(спасибо|благодарю) за (просмотр|внимание)
+подписывайтесь( на (наш )?канал)?.*
+ставьте лайк.*
+(до новых встреч|до скорой встречи|всем пока)
+# --- English
+(subtitles|captions) by.*
+.*by the amara.*
+thanks? (you )?for watching.*
+(please )?(like and )?subscribe.*
+.*www\.(mooji|0\.0)[\w.]*.*
+.*otter\.ai.*
+we'?ll (be right back|see you next week)
+# --- Hebrew
+תודה שצפיתם.*
+.*(תורגם|תרגום|כתוביות)( על ידי| ע"י|:).*
+# Sound tags like [Музыка], (applause) are stripped in code (cleanup.py, _TAGS).
+# --- junk
+(www\.)?[0.]{4,}.*
+
+[weak]
+спасибо( большое)?
+пока
+угу
+thank you( very much)?
+thanks
+bye
+you
+תודה( רבה)?

@@ -1,0 +1,8 @@
+# Personal dictionary: names, brands, terms the model should spell right.
+# One term per line, '#' starts a comment. Used for Russian and English (not Hebrew).
+# Keep it short: every term costs a little decoding time.
+Claude
+Production Studio
+ElevenLabs
+Whisper
+GitHub

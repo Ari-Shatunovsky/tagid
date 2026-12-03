@@ -1,0 +1,25 @@
+Tagid - third-party components
+==============================
+
+Models
+- openai/whisper-large-v3-turbo (converted to CTranslate2 int8) - MIT License, (c) OpenAI.
+- ivrit-ai/whisper-large-v3-turbo (converted to CTranslate2 int8) - Apache License 2.0, (c) ivrit.ai.
+- Silero VAD (inside faster-whisper) - MIT License, (c) Silero Team.
+
+Libraries
+- faster-whisper - MIT License, (c) SYSTRAN.
+- CTranslate2 - MIT License, (c) OpenNMT / SYSTRAN.
+- ONNX Runtime - MIT License, (c) Microsoft.
+- NumPy - BSD 3-Clause License.
+- tokenizers, huggingface_hub - Apache License 2.0, (c) Hugging Face.
+- sounddevice - MIT License; PortAudio - MIT-style license.
+- PyAV - BSD 3-Clause License; bundles FFmpeg libraries under the LGPL v2.1+
+  (dynamically linked, in _internal\av.libs; source: https://ffmpeg.org).
+- Qt for Python (PySide6) / Qt 6 - GNU LGPL v3. Qt libraries are dynamically linked
+  (in _internal\PySide6) and can be replaced by the user with compatible builds.
+  Qt source: https://code.qt.io  ·  LGPL text: https://www.gnu.org/licenses/lgpl-3.0.html
+- Python 3.12 - PSF License.
+- NVIDIA cuBLAS and cuDNN runtime libraries - distributed under the NVIDIA CUDA / cuDNN
+  license agreements (redistributable components). (c) NVIDIA Corporation.
+
+Full license texts of the Python packages are in _internal\*.dist-info folders.

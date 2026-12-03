@@ -22,6 +22,19 @@ Local push-to-talk dictation for Windows: Russian, Hebrew and English. Runs full
 Распознавание идёт целиком на вашем компьютере, звук и текст никуда не отправляются.
 В интернет программа ходит только чтобы скачать модели при первом запуске и раз в день проверить, нет ли новой версии.
 
-## Исходный код
+## Сборка из исходников
 
-Скоро будет здесь, под лицензией MIT.
+Нужны Python 3.12, CUDA Toolkit 12 (для cuBLAS) и, для установщика, Inno Setup 6.
+
+```powershell
+python -m venv venv
+venv\Scripts\pip install -r requirements.txt pyinstaller
+venv\Scripts\python main.py                         # запуск из исходников
+venv\Scripts\python packaging\build.py --installer   # build\installer\TagidSetup-<версия>.exe
+```
+
+Настройки — `config.json`, словарь терминов — `glossary.txt`.
+
+## Лицензия
+
+Код — MIT. Сторонние библиотеки и модели — под своими лицензиями, список в `packaging/LICENSES.txt`.

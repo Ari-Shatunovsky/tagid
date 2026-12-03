@@ -1,0 +1,43 @@
+{
+  "model_size": "C:/Programming/Python_utils/models/whisper-large-v3-turbo-ct2-int8",
+  "hebrew_model": "C:\\Programming\\Python_utils\\models\\ivrit-whisper-large-v3-turbo-ct2-int8",
+  "device": "cuda",
+  "compute_type": "auto",
+  "beam_size": 5,
+  "languages": [
+    "ru",
+    "en",
+    "he"
+  ],
+  "force_language": null,
+  "early_lid_after_sec": 2.0,
+  "prompts": {
+    "ru": "В речи могут использоваться ивритизмы: балаган, мисрад, купат холим, тиуль, кибуц, мошав, ульпан, мазган, раказ, тофес, мисрад апним, битуах леуми, арнона, ваад байт, хешбон, ришайон, тахана мерказит, рамзор, квиш, махсом, мадрих, садран, пкид, тасхир.",
+    "en": "Hi. This is a dictated message, written with normal punctuation.",
+    "he": ""
+  },
+  "min_speech_sec": 0.3,
+  "min_press_sec": 0.4,
+  "vad_threshold": 0.5,
+  "vad_max_pause_ms": 1000,
+  "sample_rate": 16000,
+  "channels": 1,
+  "auto_paste": true,
+  "restore_clipboard": true,
+  "sound_indicator": true,
+  "keep_recordings": 0,
+  "clipboard_restore_delay": 0.8,
+  "shift_insert_apps": [
+    "mintty.exe",
+    "putty.exe",
+    "kitty.exe"
+  ],
+  "live_draft": true,
+  "links": {
+    "feedback": "https://shatunovsky.ai/tagid#feedback",
+    "share": "https://shatunovsky.ai/tagid",
+    "donate": "https://mrng.to/DAnslgIL2X"
+  },
+  "model_repo_user": "shtarty",
+  "update_url": "https://shatunovsky.ai/tagid/version.json"
+}

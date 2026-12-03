@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+logs/
+recordings/
+bench/clips/
+bench/long/
+bench/results.md
+bench/shots/
+build/
+build_log.txt
+usage.json
