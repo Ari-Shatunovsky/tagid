@@ -55,8 +55,9 @@ class Transcriber:
         self.hebrew = None
         he_path = resolve(cfg.get("hebrew_model"))
         if "he" in self.languages and he_path and os.path.isdir(he_path):
-            log.info("Loading Hebrew model %s...", he_path)
-            self.hebrew = self._load(he_path, device, compute)
+            he_compute = self.hebrew_compute(compute, device)
+            log.info("Loading Hebrew model %s (%s)...", he_path, he_compute)
+            self.hebrew = self._load(he_path, device, he_compute)
         elif "he" in self.languages:
             log.warning("Hebrew model not found at %r - Hebrew goes to the base model", he_path)
         log.info("Models loaded in %.1f s", time.perf_counter() - t0)
@@ -106,6 +107,16 @@ class Transcriber:
             log.warning("compute_type %s is not supported on %s - using %s", wanted, device, got)
         return got
 
+    @classmethod
+    def hebrew_compute(cls, compute: str, device: str) -> str:
+        """The Hebrew model keeps int8 weights but runs float32 activations: its language
+        probabilities for non-Hebrew are ~1e-7..1e-9, which float16 rounds to zero, and
+        those tiny numbers are what tells short Hebrew from Russian (see hebrew_score).
+        Same VRAM; Hebrew decoding is ~70-100 ms slower on an RTX 3080."""
+        if compute in ("int8_float16", "float16", "int8_bfloat16", "bfloat16"):
+            return cls.pick_compute("int8_float32", device)
+        return compute
+
     def _load_glossary(self) -> str:
         p = ROOT / "glossary.txt"
         if not p.exists():
@@ -138,16 +149,84 @@ class Transcriber:
         """Language among the allowed ones only -> (lang, prob_among_allowed, raw_prob).
         Uses the base model (ivrit-ai's language detection is broken by its fine-tuning).
         Whisper's encoder always sees a 30 s window, so passing more audio costs nothing."""
-        with self.gpu_lock:
-            _, _, probs = self.base.detect_language(audio=speech[: SR * 30])
+        probs = self._base_lid(speech[: SR * 30])
         allowed = [(l, p) for l, p in probs if l in self.languages]
         total = sum(p for _, p in allowed) or 1.0
         lang, p = max(allowed, key=lambda x: x[1])
         return lang, p / total, p
 
     @staticmethod
+    def _audio_key(x: np.ndarray):
+        return len(x), float(x[::397].sum()), float(x[-64:].sum()) if len(x) else 0.0
+
+    def _base_lid(self, x: np.ndarray):
+        """Base-model language probabilities; the last result is kept, so the Hebrew check
+        right after a language detection on the same audio costs one pass, not two."""
+        key = self._audio_key(x)
+        last = getattr(self, "_lid_cache", None)
+        if last and last[0] == key:
+            return last[1]
+        with self.gpu_lock:
+            _, _, probs = self.base.detect_language(audio=x)
+        self._lid_cache = (key, probs)
+        return probs
+
+    @staticmethod
     def lid_confident(p_norm: float, p_raw: float) -> bool:
         return p_norm >= 0.75 and p_raw >= 0.3
+
+    # ------------------------------------------------------------------ short Hebrew
+    # Whisper's language detection misses short Hebrew: on 1.5-3 s of speech it says "ru"
+    # or "en" for ~80% of Hebrew phrases (turbo, large-v3 and small alike). The ivrit-ai
+    # model always answers "he", but HOW sure it is differs: on Hebrew the other languages
+    # get ~1e-8..1e-9, on Russian/English ~1e-7. That, together with the base model's
+    # Hebrew-vs-rest ratio, is a logistic score: Hebrew when -f_iv + 0.25*f_tu > 7.2.
+    # Set on bench/clips cut into 1.5-3 s windows: 29 of 44 Hebrew windows found (Whisper
+    # alone: 9), 0 of 127 RU/EN taken. To be re-fitted on real recordings.
+    HE_CHECK_MAX_SEC = 6.0     # longer speech: Whisper's own detection is reliable enough
+    HE_SCORE_MIN = 0.5
+    HE_W = {"iv": -4.0, "tu": 1.0, "bias": -28.8}   # see hebrew_score
+    # The ivrit-ai pass costs ~0.25-0.3 s of GPU; skip it when the base model already puts
+    # Hebrew far behind (f_tu below this). On bench windows -4.5 skips 35% of Russian and all
+    # English; -3.5 was too strict for Russian-accented Hebrew (real stretches at -3.7).
+    HE_GATE_TU = -4.5
+
+    HE_CHECK_SEG_MAX_SEC = 12.0  # language segments (cut at pauses) can run long without pauses
+
+    def hebrew_check_wanted(self, lang: str, speech_sec: float, max_sec: float | None = None) -> bool:
+        return (lang != "he" and self.hebrew is not None and "he" in self.languages
+                and 0 < speech_sec <= (max_sec or self.HE_CHECK_MAX_SEC) and not self.cfg.get("force_language"))
+
+    def hebrew_features(self, speech: np.ndarray, gate: bool = False) -> tuple[float | None, float]:
+        """(f_iv, f_tu): log10 of non-Hebrew/Hebrew by the ivrit-ai model (float32 needed)
+        and log10 of Hebrew/non-Hebrew by the base model, over the allowed languages.
+        gate: f_iv is None (ivrit-ai pass skipped) when f_tu is below HE_GATE_TU."""
+        x = speech[: SR * 30]
+        others = [l for l in self.languages if l != "he"]
+        tu = dict(self._base_lid(x))
+        f_tu = float(np.log10(max(tu.get("he", 0.0), 6e-8) / max(sum(tu.get(l, 0.0) for l in others), 6e-8)))
+        if gate and f_tu < self.HE_GATE_TU:
+            return None, f_tu
+        return self.hebrew_iv(x), f_tu
+
+    def hebrew_iv(self, speech: np.ndarray) -> float:
+        """f_iv alone (one ivrit-ai LID pass): lower = more Hebrew."""
+        others = [l for l in self.languages if l != "he"]
+        with self.gpu_lock:
+            _, _, piv = self.hebrew.detect_language(audio=speech[: SR * 30])
+        iv = dict(piv)
+        return float(np.log10(max(sum(iv.get(l, 0.0) for l in others), 1e-12) / max(iv.get("he", 0.0), 1e-12)))
+
+    def hebrew_score(self, speech: np.ndarray) -> float:
+        """Probability that this (short) speech is Hebrew although the base model said otherwise."""
+        f_iv, f_tu = self.hebrew_features(speech, gate=True)
+        if f_iv is None:
+            log.info("hebrew check: tu=%.2f -> skipped", f_tu)
+            return 0.0
+        z = self.HE_W["bias"] + self.HE_W["iv"] * f_iv + self.HE_W["tu"] * f_tu
+        p = float(1 / (1 + np.exp(-z)))
+        log.info("hebrew check: iv=%.2f tu=%.2f -> %.2f", f_iv, f_tu, p)
+        return p
 
     # ------------------------------------------------------------------ main
     def transcribe(self, audio: np.ndarray) -> Result:
@@ -165,6 +244,10 @@ class Transcriber:
         else:
             lang, p, _ = self.detect_language(speech)
             src = "final"
+            if self.hebrew_check_wanted(lang, speech_sec):
+                score = self.hebrew_score(speech)
+                if score >= self.HE_SCORE_MIN:
+                    lang, p, src = "he", score, "final>hecheck"
         t["lid"] = time.perf_counter() - t1
         return self.transcribe_speech(speech, speech_sec, lang, p, src, t, t0)
 

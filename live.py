@@ -64,9 +64,14 @@ class LiveSession:
     DRAFT_TAIL_SEC = 20.0     # beyond ~28 s of speech, single-language drafts show only the tail
     SEG_MIN_SEC = 2.5         # language segments: at least this much speech, cut at pauses >= 0.3 s
     SEG_TAIL_MERGE_SEC = 1.0  # a shorter trailing piece joins the previous segment
+    OPEN_SEG_LID_SEC = 1.5    # the open (last) segment gets a language check every 1.5 s of speech
+                              # even without a pause: switching to Hebrew mid-speech would else
+                              # wait for a pause, and the RU model shows nothing for Hebrew speech
     MINORITY_MIN_SEC = 1.5    # a language block shorter than this is absorbed by its neighbour
-    TAIL_ASSUME_SEC = 4.0     # at release an unchecked tail this short inherits the language
-    FAST_TAIL_MAX_SEC = 8.0   # ...and up to this long when the last draft can be reused as is
+    # At release an unchecked tail this short inherits the language (it would be absorbed by
+    # its neighbour anyway). Was 4 s / 8 s: "Russian lead-in, then Hebrew" lost the Hebrew tail.
+    TAIL_ASSUME_SEC = 1.5
+    FAST_TAIL_MAX_SEC = 1.5   # ...also when the last draft can be reused as is
     LONG_SPEECH_SEC = 26.0    # longer dictations are decoded in pieces cut at pauses...
     PIECE_SEC = 15.0          # ...of about this much speech: closed pieces are decoded while
                               # you speak, so the release only waits for the last one
@@ -83,10 +88,22 @@ class LiveSession:
         self.block_cache: dict[tuple, tuple] = {}  # (start, end, lang) -> (raw text, sparse-checked)
         self.draft: Draft | None = None
         self.mdraft = None                      # multi-language draft: (blocks_key, raws)
+        self.he_check = None                    # short-Hebrew check: (speech_sec_seen, score)
+        self.splits: set[int] = set()           # extra segment cuts (sample) before Hebrew at a segment end
+        self.tail_checked: dict[int, int] = {}  # segment start -> end sample when its tail was checked
+        self.cut_starts: set[int] = set()       # starts of the two parts of each such cut
+        self.head_checked: dict[int, int] = {}  # segment start -> end sample when its head was checked
+        self._finishing = False                 # finish() runs the checks itself (no early exit)
         self._prev_words: list[str] = []
+        self._grow = (0.0, 0)                   # (speech sec, text length) when the draft last grew
         self.forced = tr.cfg.get("force_language")
         self.seg_opts = VadOptions(threshold=tr.vad_opts.threshold, min_speech_duration_ms=120,
                                    min_silence_duration_ms=300, speech_pad_ms=120)
+        # Long stretches without a real pause are cut again at micro-pauses (>= 60 ms): people
+        # switch RU -> HE mid-sentence with hardly a pause, and a segment mixing both is
+        # detected as the first language.
+        self.micro_opts = VadOptions(threshold=tr.vad_opts.threshold, neg_threshold=tr.vad_opts.threshold,
+                                     min_speech_duration_ms=120, min_silence_duration_ms=60, speech_pad_ms=30)
         self.done = threading.Event()
         self.busy = False  # worker is running a GPU job (for tests)
         self.pump = threading.Thread(target=self._pump, daemon=True)
@@ -143,8 +160,11 @@ class LiveSession:
         segs = self._segments(self.vad.speech_probs(), len(audio))
         if segs and not self.forced:
             last = segs[-1]
-            if last[0]["start"] not in self.seg_lid and _sec(last) > self.FAST_TAIL_MAX_SEC:
+            if self._seg_get(last[0]["start"]) is None and _sec(last) > self.FAST_TAIL_MAX_SEC:
                 return None  # a long unchecked stretch at the end: let the slow path look at it
+            if any(self._tail_due(s, final=True) or self._head_due(s) for s in self._tail_final_segs(segs)):
+                log.debug("reuse: tail check pending")
+                return None  # Hebrew at the end of the last segment not ruled out yet
         blocks = self._blocks(segs) if (segs and not self.forced) else None
         units = self._units(blocks, segs, speech_sec)
         if units and len(units) > 1:
@@ -158,6 +178,8 @@ class LiveSession:
         d = self.draft
         if not sl or not d or not d.full or d.lang != sl[0]:
             return None
+        if self._he_check_due(sl[0], speech_sec):
+            return None  # short speech, Hebrew not ruled out yet: the slow path checks it
         probs = self.vad.speech_probs()
         if bool((probs[d.probs_len:] >= self.tr.vad_opts.threshold).any()):
             return None
@@ -180,6 +202,9 @@ class LiveSession:
         otherwise the whole-utterance detection if it is fresh enough."""
         if self.forced:
             return self.forced, 1.0, "forced"
+        hc = self._he_fresh(speech_sec)
+        if hc is not None and hc >= self.tr.HE_SCORE_MIN:
+            return "he", hc, "hecheck"
         if blocks and any(self._seg_confident(v) for v in self.seg_lid.values()):
             return blocks[0]["lang"], 1.0, "seg"
         lid = self.lid
@@ -189,22 +214,81 @@ class LiveSession:
             return lid[0], lid[1], "early"
         return None
 
+    # ------------------------------------------------------------- short Hebrew
+    HE_FRESH_SEC = 0.5    # a check on this much less speech still counts at release
+    HE_RECHECK_SEC = 0.6  # while speaking, re-check after this much new speech
+
+    def _he_fresh(self, speech_sec: float):
+        """Score of a Hebrew check that covers (nearly) all speech, else None."""
+        hc = self.he_check
+        if hc and speech_sec - hc[0] <= self.HE_FRESH_SEC:
+            return hc[1]
+        return None
+
+    def _he_check_due(self, lang, speech_sec: float) -> bool:
+        return (lang is not None and self.tr.hebrew_check_wanted(lang, speech_sec)
+                and self._he_fresh(speech_sec) is None)
+
+    def _run_he_check(self, speech_sec: float) -> float:
+        lid_in = self._speech_for_lid()
+        score = self.tr.hebrew_score(lid_in if len(lid_in) else self._speech()[0])
+        self.he_check = (speech_sec, score)
+        return score
+
     # ------------------------------------------------------------- language segments
-    def _segments(self, probs, length) -> list[list[dict]]:
-        """Speech chunks (pauses >= 0.3 s) grouped into segments of >= SEG_MIN_SEC."""
+    def _group(self, chunks, tail_merge_sec: float) -> list[list[dict]]:
+        """Chunks grouped into segments of >= SEG_MIN_SEC; a short tail joins the previous one."""
         segs, cur, dur = [], [], 0
-        for ch in chunks_from_probs(probs, length, self.seg_opts):
+        for ch in chunks:
             cur.append(ch)
             dur += ch["end"] - ch["start"]
             if dur >= self.SEG_MIN_SEC * SR:
                 segs.append(cur)
                 cur, dur = [], 0
         if cur:
-            if segs and dur < self.SEG_TAIL_MERGE_SEC * SR:
+            if segs and dur < tail_merge_sec * SR:
                 segs[-1] = segs[-1] + cur
             else:
                 segs.append(cur)
         return segs
+
+    def _segments(self, probs, length) -> list[list[dict]]:
+        """Speech chunks (pauses >= 0.3 s) grouped into segments of >= SEG_MIN_SEC; a segment
+        longer than 2 * SEG_MIN_SEC is split again at micro-pauses (see micro_opts); then the
+        cuts found by the tail check (Hebrew at the end of a RU/EN segment) are applied."""
+        return self._apply_splits(self._segments_vad(probs, length))
+
+    def _apply_splits(self, segs):
+        if not self.splits:
+            return segs
+        out = []
+        for seg in segs:
+            cur = seg
+            for c in sorted(c for c in self.splits if seg[0]["start"] < c < seg[-1]["end"]):
+                left = [{"start": ch["start"], "end": min(ch["end"], c)} for ch in cur if ch["start"] < c]
+                right = [{"start": max(ch["start"], c), "end": ch["end"]} for ch in cur if ch["end"] > c]
+                if left and right:
+                    out.append(left)
+                    cur = right
+            out.append(cur)
+        return out
+
+    def _segments_vad(self, probs, length) -> list[list[dict]]:
+        segs = self._group(chunks_from_probs(probs, length, self.seg_opts), self.SEG_TAIL_MERGE_SEC)
+        if not any(_sec(s) >= 2 * self.SEG_MIN_SEC for s in segs):
+            return segs
+        micro = chunks_from_probs(probs, length, self.micro_opts)
+        out = []
+        for seg in segs:
+            if _sec(seg) < 2 * self.SEG_MIN_SEC:
+                out.append(seg)
+                continue
+            s0, e0 = seg[0]["start"], seg[-1]["end"]
+            inner = [{"start": max(c["start"], s0), "end": min(c["end"], e0)}
+                     for c in micro if c["end"] > s0 and c["start"] < e0]
+            pieces = self._group(inner, 0.6 * self.SEG_MIN_SEC) if inner else [seg]
+            out.extend(pieces if len(pieces) > 1 else [seg])
+        return out
 
     def _update_seg_lids(self, audio, segs, closed_all: bool, final: bool = False, max_ops=None) -> int:
         """Detect the language of segments closed by a pause (each once). Returns how many ran."""
@@ -216,19 +300,237 @@ class LiveSession:
                 break
             start, end = seg[0]["start"], seg[-1]["end"]
             closed = i < len(segs) - 1 or closed_all
-            known = self.seg_lid.get(start)
+            known = self._seg_get(start)
             sec = _sec(seg)
-            if not closed or sec < 1.0:
-                continue  # only segments closed by a pause (cheaper; the open one is checked at release)
-            if known and known[3] >= end - int(0.5 * SR):
+            if sec < 1.0:
                 continue
+            if closed:
+                if known and known[3] >= end - int(0.5 * SR):
+                    continue
+            else:  # open segment: every OPEN_SEG_LID_SEC of new speech; not when it is the only
+                # one (the whole-utterance detection and Hebrew check already cover that audio)
+                if (i == 0 or sec < self.OPEN_SEG_LID_SEC
+                        or (known and known[3] >= end - int(self.OPEN_SEG_LID_SEC * SR))):
+                    continue
             if final and i == len(segs) - 1 and not known and self._tail_can_inherit(sec):
                 continue
-            lang, p, raw = self.tr.detect_language(join_chunks(audio, seg))
+            x = join_chunks(audio, seg)
+            lang, p, raw = self.tr.detect_language(x)
+            # Whisper calls short Hebrew stretches "ru"/"en" (often with low confidence): ask the
+            # Hebrew check; the base model's probabilities are cached, so a clear RU/EN costs nothing.
+            if lang != "he" and self.tr.hebrew_check_wanted(lang, sec, self.tr.HE_CHECK_SEG_MAX_SEC):
+                score = self.tr.hebrew_score(x)
+                if score >= self.tr.HE_SCORE_MIN:
+                    lang, p, raw = "he", 1.0, 1.0
+            if known and self._seg_confident(known) and not self._seg_confident((lang, p, raw)):
+                lang, p, raw = known[:3]  # a weak re-check does not undo a confident one (no flicker)
             self.seg_lid[start] = (lang, p, raw, end)
             ops += 1
             log.debug("segment %.1f-%.1fs: %s %.2f/%.2f", start / SR, end / SR, lang, p, raw)
         return ops
+
+    # ------------------------------------------------------------- Hebrew at either end of a segment
+    # "Russian, then Hebrew" (or the other way round) with no pause in between: the segment is
+    # detected as Russian and the Hebrew part is decoded by the RU model (transliterated or
+    # dropped). So the first and the last TAIL_SEC of a long Russian segment get the Hebrew
+    # check; on a hit the segment is cut at the pause that best separates the Hebrew. The rest
+    # is checked for Hebrew too: if it is Hebrew as well, the whole segment is Hebrew (no cut);
+    # else it keeps the segment's language and is itself checked again (the Hebrew may go on).
+    TAIL_SEG_MIN_SEC = 3.0   # only segments with at least this much speech
+    TAIL_SEC = 2.0           # the checked head / tail
+    TAIL_RECHECK_SEC = 1.0   # a growing (open) segment: tail again after this much more audio
+    TAIL_FINAL_SEC = 0.7     # at release: only if at least this much at the end is unchecked
+    TAIL_KEEP_SEC = 1.0      # both sides of a cut keep at least this much speech
+    TAIL_CUT_CANDIDATES = 3
+
+    TAIL_LANGS = ("ru",)     # "en" is left out: Whisper often calls Hebrew "en" with high
+                             # confidence, and cutting such a segment breaks the Hebrew
+
+    def _tail_final_segs(self, segs):
+        """At release only the last segment and the parts of a cut are checked: earlier
+        segments were checked while speaking (re-checking them all costs ~50 ms each)."""
+        if not segs:
+            return []
+        out = [s for s in segs[:-1] if self.cut_starts and any(
+            abs(s[0]["start"] - k) <= self.SEG_KEY_SLACK for k in self.cut_starts)]
+        return out + [segs[-1]]
+
+    def _tail_lang(self, seg):
+        """The segment's language if it is confidently one of TAIL_LANGS, else None: Hebrew
+        that Whisper took for "ru" usually comes with low confidence, and must not be cut."""
+        v, lid = self._seg_get(seg[0]["start"]), self.lid
+        if v:
+            lang = v[0] if self._seg_confident(v) else None
+        else:
+            lang = lid[0] if (lid and self.tr.lid_confident(lid[1], lid[2])) else None
+        return lang if lang in self.TAIL_LANGS else None
+
+    def _edge_ok(self, seg) -> bool:
+        return not (self.forced or self.tr.hebrew is None or "he" not in self.tr.languages
+                    or _sec(seg) < self.TAIL_SEG_MIN_SEC or self._tail_lang(seg) is None)
+
+    def _head_due(self, seg) -> bool:
+        return self._edge_ok(seg) and self._near(self.head_checked, seg[0]["start"]) is None
+
+    def _tail_due(self, seg, final: bool) -> bool:
+        if not self._edge_ok(seg):
+            return False
+        done = self._near(self.tail_checked, seg[0]["start"])
+        return done is None or (seg[-1]["end"] - done) >= (
+            self.TAIL_FINAL_SEC if final else self.TAIL_RECHECK_SEC) * SR
+
+    @staticmethod
+    def _pos_back(seg, sec: float) -> int:
+        """Sample position `sec` seconds of speech before the end of the segment."""
+        need = int(sec * SR)
+        for ch in reversed(seg):
+            n = ch["end"] - ch["start"]
+            if need <= n:
+                return ch["end"] - need
+            need -= n
+        return seg[0]["start"]
+
+    @staticmethod
+    def _pos_fwd(seg, sec: float) -> int:
+        """Sample position `sec` seconds of speech after the start of the segment."""
+        need = int(sec * SR)
+        for ch in seg:
+            n = ch["end"] - ch["start"]
+            if need <= n:
+                return ch["start"] + need
+            need -= n
+        return seg[-1]["end"]
+
+    @staticmethod
+    def _part(seg, a, b):
+        return [{"start": max(ch["start"], a), "end": min(ch["end"], b)}
+                for ch in seg if ch["end"] > a and ch["start"] < b]
+
+    def _cut_point(self, audio, seg, head: bool):
+        """Where the Hebrew ends (head) / begins (tail): among the deepest (micro-)pauses from
+        0.5 s inside the checked edge up to 1 s from the other end (people switch at a phrase
+        boundary, rarely mid-word), the one whose Hebrew side sounds most Hebrew (highest
+        Hebrew-check logit: Russian words left in it pull it down, cutting into the Hebrew
+        loses evidence)."""
+        start, end = seg[0]["start"], seg[-1]["end"]
+        lo = self._pos_fwd(seg, self.TAIL_KEEP_SEC)
+        hi = self._pos_back(seg, self.TAIL_KEEP_SEC)
+        if head:
+            t = self._pos_fwd(seg, self.TAIL_SEC)
+            a, b = lo, min(hi, t + SR // 2)
+        else:
+            t = self._pos_back(seg, self.TAIL_SEC)
+            a, b = max(lo, t - SR // 2), hi
+        if b <= a:
+            return None
+        probs = self.vad.speech_probs()
+        fa, fb = a // 512 + 1, min(b // 512, len(probs) - 1)
+        if fb <= fa:
+            return t
+        sm = np.convolve(probs[fa - 1: fb + 1], np.ones(3) / 3, mode="valid")  # 3-frame mean
+        # local minima, deepest first, at least 0.25 s apart
+        mins = [i for i in range(len(sm)) if (i == 0 or sm[i] <= sm[i - 1]) and (i == len(sm) - 1 or sm[i] <= sm[i + 1])]
+        cands = []
+        for i in sorted(mins, key=lambda i: sm[i]):
+            if all(abs(i - j) * 512 >= SR // 4 for j in cands):
+                cands.append(i)
+            if len(cands) >= self.TAIL_CUT_CANDIDATES:
+                break
+        if len(cands) == 1 or self._finishing:
+            return (fa + cands[0]) * 512  # at release: no scoring (2 LID passes per candidate)
+        # Scored by the ivrit-ai model alone (one LID pass per side; the base model adds little
+        # here): the Hebrew side should sound Hebrew, the speech right across the cut should not.
+        best, best_s = None, -1e9
+        for i in cands:
+            if best is not None and self.done.is_set() and not self._finishing:
+                break  # key released: take the best so far, the release waits for this step
+            c = (fa + i) * 512
+            if head:
+                he, other = self._part(seg, start, c), self._part(seg, c, end)
+                other = self._part(other, other[0]["start"], self._pos_fwd(other, self.TAIL_SEC))
+            else:
+                he, other = self._part(seg, c, end), self._part(seg, start, c)
+                other = self._part(other, self._pos_back(other, self.TAIL_SEC), other[-1]["end"])
+            iv_he = self.tr.hebrew_iv(join_chunks(audio, he))
+            iv_other = self.tr.hebrew_iv(join_chunks(audio, other))
+            log.debug("cut candidate %.2fs (vad %.2f): iv_he=%.2f iv_other=%.2f", c / SR, sm[i], iv_he, iv_other)
+            if iv_other - iv_he > best_s:
+                best, best_s = c, iv_other - iv_he
+        return best
+
+    def _tail_check(self, audio, segs, final: bool = False, max_ops=None) -> int:
+        """Check segment heads and tails for Hebrew; returns how many checks ran. After a
+        cut it returns at once: the segments have changed."""
+        ops = 0
+        for seg in segs:
+            for head in (True, False):
+                if max_ops is not None and ops >= max_ops:
+                    return ops
+                if self.done.is_set() and not final:
+                    return ops
+                if not (self._head_due(seg) if head else self._tail_due(seg, final)):
+                    continue
+                start, end = seg[0]["start"], seg[-1]["end"]
+                if head:
+                    self.head_checked[start] = end
+                else:
+                    self.tail_checked[start] = end
+                ops += 1
+                x = join_chunks(audio, seg)
+                n = int(self.TAIL_SEC * SR)
+                score = self.tr.hebrew_score(x[:n] if head else x[-n:])
+                if score >= self.tr.HE_SCORE_MIN and self._cut_at(audio, seg, head, score):
+                    return ops
+        return ops
+
+    def _cut_at(self, audio, seg, head: bool, score: float) -> bool:
+        start, end = seg[0]["start"], seg[-1]["end"]
+        where = "start" if head else "end"
+        cut = self._cut_point(audio, seg, head)
+        if cut is None:
+            return False
+        lang = self._tail_lang(seg)
+        rest = self._part(seg, cut, end) if head else self._part(seg, start, cut)
+        if _sec(rest) <= self.tr.HE_CHECK_SEG_MAX_SEC and self.tr.hebrew_score(join_chunks(audio, rest)) >= self.tr.HE_SCORE_MIN:
+            # the rest sounds Hebrew too: the whole segment is Hebrew
+            self.seg_lid[start] = ("he", 1.0, 1.0, end)
+            log.info("segment %.1f-%.1fs: Hebrew at the %s and in the rest -> all Hebrew",
+                     start / SR, end / SR, where)
+            return True
+        rs = next(max(ch["start"], cut) for ch in seg if ch["end"] > cut)
+        self.splits.add(cut)
+        self.cut_starts.update((start, rs))
+        if head:  # [start, cut) Hebrew, settled; [rs, end) keeps the language, checked again
+            self.seg_lid[start] = ("he", 1.0, 1.0, cut)
+            self.seg_lid[rs] = (lang, 1.0, 1.0, end)
+            self.tail_checked[start] = cut
+            self.tail_checked.pop(rs, None)
+            self.head_checked.pop(rs, None)
+        else:     # [start, cut) keeps the language, checked again; [rs, end) Hebrew, settled
+            self.seg_lid[start] = (lang, 1.0, 1.0, cut)
+            self.seg_lid[rs] = ("he", 1.0, 1.0, end)
+            self.tail_checked.pop(start, None)
+            self.tail_checked[rs] = end
+            # no head_checked[rs]: if Russian follows without a pause, the open Hebrew part is
+            # re-detected as "ru" and then its head (the Hebrew) must be found again
+            self.head_checked.pop(rs, None)
+        log.info("segment %.1f-%.1fs: Hebrew at the %s (%.2f), cut at %.1fs",
+                 start / SR, end / SR, where, score, cut / SR)
+        return True
+
+    SEG_KEY_SLACK = SR // 4
+
+    def _seg_get(self, start):
+        """Language of the segment starting at `start`. A segment start can move by a frame
+        or two as the VAD sees more audio: the nearest entry within SEG_KEY_SLACK counts."""
+        return self._near(self.seg_lid, start)
+
+    def _near(self, d: dict, start):
+        v = d.get(start)
+        if v is not None or not d:
+            return v
+        k = min(d, key=lambda k: abs(k - start))
+        return d[k] if abs(k - start) <= self.SEG_KEY_SLACK else None
 
     @staticmethod
     def _seg_confident(v) -> bool:
@@ -248,7 +550,7 @@ class LiveSession:
         fallback = self.lid[0] if self.lid else "ru"
         langs, prev = [], None
         for seg in segs:
-            v = self.seg_lid.get(seg[0]["start"])
+            v = self._seg_get(seg[0]["start"])
             lang = v[0] if (v and self._seg_confident(v)) else prev
             langs.append(lang)
             prev = lang or prev
@@ -266,7 +568,7 @@ class LiveSession:
 
         blocks = merge(zip(langs, segs))
         while len(blocks) > 1:
-            small = next((i for i, (_, ch) in enumerate(blocks) if _sec(ch) < self.MINORITY_MIN_SEC), None)
+            small = next((i for i, (_, ch) in enumerate(blocks) if _sec(ch) < self._minority_sec(ch)), None)
             if small is None:
                 break
             j = small - 1 if small > 0 else small + 1
@@ -274,6 +576,14 @@ class LiveSession:
             blocks[small] = (lang_j, blocks[small][1])
             blocks = merge(blocks)
         return [{"lang": l, "chunks": ch} for l, ch in blocks]
+
+    def _minority_sec(self, chunks) -> float:
+        """Both sides of a tail-check cut are kept down to TAIL_KEEP_SEC: the cut is already
+        based on a check (e.g. a 1.4 s Russian lead-in before Hebrew)."""
+        if self.cut_starts and any(abs(c["start"] - k) <= self.SEG_KEY_SLACK
+                                   for c in chunks for k in self.cut_starts):
+            return self.TAIL_KEEP_SEC
+        return self.MINORITY_MIN_SEC
 
     def _units(self, blocks, segs, speech_sec):
         """Decode units. Usually the language blocks as they are; in a long dictation each
@@ -358,11 +668,21 @@ class LiveSession:
             except Exception:
                 log.exception("on_update failed")
 
-    def _show(self, text: str, lang: str, prefix: str = ""):
+    PENDING_SEC = 1.0  # speech this long without the draft growing -> a dim "…" at its end
+
+    def _show(self, text: str, lang: str, prefix: str = "", sec: float | None = None):
         words = text.split()
         k = local_agreement(self._prev_words, words)
         self._prev_words = words
-        self._notify(lang=lang, committed=prefix + " ".join(words[:k]), tentative=" ".join(words[k:]))
+        tentative = " ".join(words[k:])
+        # Speech goes on but the text does not grow (typically: switched to Hebrew and the
+        # language is not settled yet, so the RU model returns nothing): show that work is pending.
+        if sec is not None:
+            if len(text) > self._grow[1]:
+                self._grow = (sec, len(text))
+            elif sec - self._grow[0] >= self.PENDING_SEC:
+                tentative = (tentative + " …").strip()
+        self._notify(lang=lang, committed=prefix + " ".join(words[:k]), tentative=tentative)
 
     def _work(self):
         """Background loop. At most ONE GPU operation per step (a language check or one
@@ -410,8 +730,19 @@ class LiveSession:
                 if not self.forced:
                     if not draft_first and self._update_seg_lids(audio, segs, closed_all=paused, max_ops=1):
                         continue
+                    if not draft_first and self._tail_check(audio, segs, max_ops=1):
+                        continue
                     blocks = self._blocks(segs)
                 units = self._units(blocks, segs, sec)
+                # 2a) short speech said to be RU/EN: is it really short Hebrew? Re-checked as
+                # speech grows, so at release a fresh enough result is usually at hand.
+                if (not draft_first and (not units or len(units) <= 1)
+                        and self._he_check_due(self.draft_ready_lang(), sec)
+                        and (paused or self.he_check is None or sec - self.he_check[0] >= self.HE_RECHECK_SEC)):
+                    if self._run_he_check(sec) >= self.tr.HE_SCORE_MIN:
+                        self._notify(lang="he")
+                        last_draft_len = 0  # redraft now with the Hebrew model
+                    continue
                 # 2b) a long dictation: decode a newly closed piece even between drafts
                 if units and len(units) > 1 and not draft_first and self.drafts:
                     closed = [u for u in units[:-1] if not self.block_cache.get(self._block_key(u), (0, False))[1]]
@@ -431,7 +762,7 @@ class LiveSession:
                     raws = [self.block_cache[self._block_key(b)][0] for b in units]
                     self.mdraft = (self._blocks_sig(units), raws, plen)
                     text, _ = self.tr.filter.clean(" ".join(r for r in raws if r), sec)
-                    self._show(text, units[-1]["lang"])
+                    self._show(text, units[-1]["lang"], sec=sec)
                 else:
                     sl = self._single_lang(blocks, sec)
                     lang = sl[0] if sl else (self.lid[0] if self.lid else "ru")
@@ -440,7 +771,7 @@ class LiveSession:
                     raw = self.tr.decode(d_in, lang, check=False)
                     self.draft = Draft(raw, lang, speech, splen, full)
                     text, _ = self.tr.filter.clean(raw, sec)
-                    self._show(text, lang, "" if full else "… ")
+                    self._show(text, lang, "" if full else "… ", sec=sec)
                 last_draft_t, last_draft_len = time.monotonic(), plen
             except Exception:
                 log.exception("live job failed")
@@ -476,6 +807,14 @@ class LiveSession:
             if not self.forced:
                 if speech_sec >= self.SEG_MIN_SEC + self.MINORITY_MIN_SEC:
                     self._update_seg_lids(audio, segs, closed_all=True, final=True)
+                self._finishing = True
+                for _ in range(3):
+                    n_cuts = len(self.splits)
+                    if (not self._tail_check(audio, self._tail_final_segs(segs), final=True)
+                            or len(self.splits) == n_cuts):
+                        break
+                    segs = self._segments(self.vad.speech_probs(), len(audio))
+                    self._update_seg_lids(audio, segs, closed_all=True, final=True)
                 blocks = self._blocks(segs)
             units = self._units(blocks, segs, speech_sec)
             if units and len(units) > 1:
@@ -498,6 +837,10 @@ class LiveSession:
             lid_in = self._speech_for_lid()
             lang, p, _ = self.tr.detect_language(lid_in if len(lid_in) else speech)
             src = "final"
+        if self._he_check_due(lang, speech_sec):
+            score = self._run_he_check(speech_sec)
+            if score >= self.tr.HE_SCORE_MIN:
+                lang, p, src = "he", score, src + ">hecheck"
         t["lid"] = time.perf_counter() - t1
 
         raw = None

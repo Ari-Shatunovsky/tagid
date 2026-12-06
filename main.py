@@ -331,7 +331,7 @@ class App:
             else:
                 log.info("nothing to type (%s, speech %.1fs)", r.dropped, r.speech_sec)
                 self.ui("flash", ("nothing", "Не услышал речи", 0.9))
-            threading.Thread(target=self._save_recording, args=(session.audio(),), daemon=True).start()
+            threading.Thread(target=self._save_recording, args=(session.audio(), r), daemon=True).start()
         except Exception:
             log.exception("transcription failed")
             self.play("error")
@@ -340,19 +340,26 @@ class App:
             with self.lock:
                 self.state = "idle"
 
-    def _save_recording(self, audio: np.ndarray):
+    def _save_recording(self, audio: np.ndarray, r=None):
+        """Last N recordings + what was recognized (a .json next to each .wav) for tests."""
         keep = int(self.cfg.get("keep_recordings", 0))
         if keep <= 0 or not len(audio):
             return
         d = ROOT / "recordings"
         d.mkdir(exist_ok=True)
-        with wave.open(str(d / time.strftime("%Y%m%d-%H%M%S.wav")), "wb") as w:
+        stem = d / time.strftime("%Y%m%d-%H%M%S")
+        with wave.open(str(stem.with_suffix(".wav")), "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(16000)
             w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+        if r is not None:
+            meta = {"text": r.text, "language": r.language, "lang_p": round(r.lang_prob or 0, 3),
+                    "lid_source": r.lid_source, "speech_sec": round(r.speech_sec or 0, 2)}
+            stem.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         for old in sorted(d.glob("*.wav"))[:-keep]:
             old.unlink(missing_ok=True)
+            old.with_suffix(".json").unlink(missing_ok=True)
 
     # ------------------------------------------------------------------ lifecycle
     def _load(self):
