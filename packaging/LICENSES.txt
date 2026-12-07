@@ -4,6 +4,7 @@ Tagid - third-party components
 Models
 - openai/whisper-large-v3-turbo (converted to CTranslate2 int8) - MIT License, (c) OpenAI.
 - ivrit-ai/whisper-large-v3-turbo (converted to CTranslate2 int8) - Apache License 2.0, (c) ivrit.ai.
+- The same two models converted to OpenVINO IR int8 (Intel GPUs), same licenses.
 - Silero VAD (inside faster-whisper) - MIT License, (c) Silero Team.
 
 Libraries
@@ -18,6 +19,8 @@ Libraries
 - Qt for Python (PySide6) / Qt 6 - GNU LGPL v3. Qt libraries are dynamically linked
   (in _internal\PySide6) and can be replaced by the user with compatible builds.
   Qt source: https://code.qt.io  ·  LGPL text: https://www.gnu.org/licenses/lgpl-3.0.html
+- OpenVINO, OpenVINO GenAI, OpenVINO Tokenizers, oneTBB - Apache License 2.0, (c) Intel Corporation.
+- Khronos OpenCL ICD Loader (OpenCL.dll) - Apache License 2.0, (c) The Khronos Group Inc.
 - Python 3.12 - PSF License.
 - NVIDIA cuBLAS and cuDNN runtime libraries - distributed under the NVIDIA CUDA / cuDNN
   license agreements (redistributable components). (c) NVIDIA Corporation.

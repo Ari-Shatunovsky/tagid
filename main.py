@@ -36,15 +36,6 @@ def setup_logging():
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def cuda_gpu_present() -> bool:
-    try:
-        import ctranslate2
-        return ctranslate2.get_cuda_device_count() > 0
-    except Exception:
-        log.exception("CUDA check failed")
-        return False
-
-
 def single_instance() -> bool:
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\Tagid_v1")
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
@@ -363,11 +354,15 @@ class App:
 
     # ------------------------------------------------------------------ lifecycle
     def _load(self):
-        if self.cfg.get("device", "cuda") == "cuda" and not cuda_gpu_present():
-            log.error("no CUDA GPU found - cannot run")
-            self.ui("fatal", "Tagid не может работать: не найдена видеокарта NVIDIA с CUDA "
-                             "(нужна GeForce RTX или GTX 10xx/16xx, от 4 ГБ, свежий драйвер).")
+        import engine
+        backend, device, desc = engine.select(self.cfg)
+        if backend is None:
+            log.error("no supported GPU: %s", desc)
+            self.ui("fatal", "Tagid не может работать: нужна видеокарта NVIDIA (GeForce RTX или "
+                             "GTX 10xx/16xx, от 4 ГБ) или Intel (Arc, Core Ultra) со свежим драйвером.")
             return
+        log.info("engine: %s", desc)
+        self.cfg["_backend"], self.cfg["_device"] = backend, device
         cfg = self._ensure_models()
         if cfg is None:
             return  # cancelled - quit() is on its way
@@ -413,7 +408,7 @@ class App:
             found = models.find(self.cfg)
         cfg = dict(self.cfg)
         for role, path in found.items():
-            cfg[models.CFG_KEY[role]] = path
+            cfg[models.cfg_key(cfg)[role]] = path
         return cfg
 
     def _dl_progress(self, done, total, text):

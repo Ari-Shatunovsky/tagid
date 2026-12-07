@@ -38,24 +38,63 @@ class Result:
     lid_source: str = ""  # forced / early / final
 
 
+def _norm_words(text: str) -> list[str]:
+    import unicodedata
+    s = unicodedata.normalize("NFKC", text).lower()
+    s = "".join(" " if unicodedata.category(ch).startswith(("P", "S")) else ch for ch in s)
+    return s.split()
+
+
+def looping(text: str) -> bool:
+    """The decoder got stuck: one word or a short phrase repeated over and over."""
+    w = _norm_words(text)
+    if len(w) < 8:
+        return False
+    run = best = 1
+    for a, b in zip(w, w[1:]):
+        run = run + 1 if a == b else 1
+        best = max(best, run)
+    if best >= 5:
+        return True
+    for n in (2, 3, 4):  # repeated n-grams
+        grams = [tuple(w[i:i + n]) for i in range(len(w) - n + 1)]
+        if grams and max(grams.count(g) for g in set(grams)) >= 5:
+            return True
+    return False
+
+
 class Transcriber:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        device = cfg.get("device", "cuda")
-        compute = self.pick_compute(cfg.get("compute_type", "float16"), device)
+        backend, device = cfg.get("_backend"), cfg.get("_device")
+        if not backend:
+            from engine import select
+            backend, device, _ = select(cfg)
+        self.backend = backend or "ctranslate2"
+        if self.backend == "openvino":
+            device = device or "GPU"
+            compute = "openvino"
+            base_key, he_key = "ov_model", "ov_hebrew_model"
+        else:
+            device = device or cfg.get("device", "cuda")
+            compute = self.pick_compute(cfg.get("compute_type", "float16"), device)
+            base_key, he_key = "model_size", "hebrew_model"
+        self.device = device
+        self.light = False   # light load level (slow GPU): see _self_check and LiveSession
+        self.lid_sec = 0.0   # measured language-detection time (OpenVINO)
         self.languages = cfg.get("languages", ["ru", "en", "he"])
         self.prompts = cfg.get("prompts", {})
         self.min_speech_sec = float(cfg.get("min_speech_sec", 0.3))
         self.beam_size = int(cfg.get("beam_size", 5))
 
         t0 = time.perf_counter()
-        log.info("Loading base model %s on %s (%s)...", cfg.get("model_size"), device, compute)
-        self.base = self._load(resolve(cfg.get("model_size", "large-v3-turbo")), device, compute)
+        log.info("Loading base model %s on %s (%s)...", cfg.get(base_key), device, compute)
+        self.base = self._load(resolve(cfg.get(base_key, "large-v3-turbo")), device, compute)
 
         self.hebrew = None
-        he_path = resolve(cfg.get("hebrew_model"))
+        he_path = resolve(cfg.get(he_key))
         if "he" in self.languages and he_path and os.path.isdir(he_path):
-            he_compute = self.hebrew_compute(compute, device)
+            he_compute = compute if self.backend == "openvino" else self.hebrew_compute(compute, device)
             log.info("Loading Hebrew model %s (%s)...", he_path, he_compute)
             self.hebrew = self._load(he_path, device, he_compute)
         elif "he" in self.languages:
@@ -74,9 +113,13 @@ class Transcriber:
         self._warmup()
 
     # ------------------------------------------------------------------ helpers
-    @staticmethod
-    def _load(name, device, compute):
+    def _load(self, name, device, compute):
         """Cache first: no network round-trip at boot; download only if not cached yet."""
+        if self.backend == "openvino":
+            # LID probabilities are computed on the CPU in float64 (ov_whisper.detect_language),
+            # so the Hebrew detector needs no special precision here.
+            from ov_whisper import OVWhisperModel
+            return OVWhisperModel(name, device)
         try:
             return WhisperModel(name, device=device, compute_type=compute, local_files_only=True)
         except Exception:
@@ -132,8 +175,42 @@ class Transcriber:
         dummy = np.zeros(SR, dtype=np.float32)
         for m in filter(None, (self.base, self.hebrew)):
             list(m.transcribe(dummy, language="en", beam_size=1)[0])
-        self.base.detect_language(audio=dummy)
+        self.base.detect_language(audio=dummy)  # OpenVINO: compiles the LID encoder/decoder
+        if self.backend == "openvino":
+            self._self_check()
+        if self.hebrew is not None and not self.light:
+            self.hebrew.detect_language(audio=dummy)  # the Hebrew detector's LID (OpenVINO: compiled here)
         StreamingVAD().feed(dummy, final=True)
+
+    # ------------------------------------------------------------------ OpenVINO self-check
+    # Every job while speaking is a language detection or a decode; on a slow GPU each costs
+    # 1.3-2.7 s (Core Ultra 255U, Iris Xe) against 0.1-0.3 s on Arc / NVIDIA. So the measured
+    # LID time switches a whole set of live features.
+    LIGHT_LID_SEC = 0.3
+
+    def _self_check(self):
+        caps = []
+        try:
+            import openvino as ov
+            caps = [str(c) for c in ov.Core().get_property(self.device, "OPTIMIZATION_CAPABILITIES")]
+        except Exception:
+            log.exception("cannot read the capabilities of %s", self.device)
+        # Beam search in fp16 on GPUs without XMX matrix engines loops on ~half the phrases
+        # (Core Ultra 255U, Iris Xe); greedy decoding does not. Arc / Core Ultra H keep beam 5.
+        xmx = "GPU_HW_MATMUL" in caps
+        if self.device.startswith("GPU") and not xmx and self.beam_size > 1:
+            self.beam_size = 1
+        dummy = np.zeros(SR * 5, dtype=np.float32)
+        times = []
+        for _ in range(2):
+            t = time.perf_counter()
+            self.base.detect_language(audio=dummy)
+            times.append(time.perf_counter() - t)
+        self.lid_sec = min(times)
+        mode = self.cfg.get("performance_mode", "auto")
+        self.light = mode == "light" or (mode != "full" and self.lid_sec > self.LIGHT_LID_SEC)
+        log.info("OpenVINO self-check on %s: capabilities %s, LID %.0f ms -> beam %d, %s mode",
+                 self.device, caps, self.lid_sec * 1e3, self.beam_size, "light" if self.light else "full")
 
     def vad(self, audio: np.ndarray) -> tuple[np.ndarray, float]:
         """Offline VAD for a whole clip. Pauses longer than vad_max_pause_ms are cut out.
@@ -194,7 +271,7 @@ class Transcriber:
     HE_CHECK_SEG_MAX_SEC = 12.0  # language segments (cut at pauses) can run long without pauses
 
     def hebrew_check_wanted(self, lang: str, speech_sec: float, max_sec: float | None = None) -> bool:
-        return (lang != "he" and self.hebrew is not None and "he" in self.languages
+        return (lang != "he" and self.hebrew is not None and "he" in self.languages and not self.light
                 and 0 < speech_sec <= (max_sec or self.HE_CHECK_MAX_SEC) and not self.cfg.get("force_language"))
 
     def hebrew_features(self, speech: np.ndarray, gate: bool = False) -> tuple[float | None, float]:
@@ -285,6 +362,17 @@ class Transcriber:
 
         no_ts = speech_sec <= 28
         text = first if first is not None else run(no_ts)
+        if self.backend == "openvino" and self.beam_size > 1 and looping(text):
+            # OpenVINO has no temperature fallback; beam search in fp16 on GPUs without XMX
+            # (Iris Xe, Core Ultra U) sometimes gets stuck repeating a phrase. beam 1 does not.
+            beams, self.beam_size = self.beam_size, 1
+            try:
+                retry = run(no_ts)
+            finally:
+                self.beam_size = beams
+            log.info("looping text with beam %d - retried with beam 1: %r -> %r", beams, text[:60], retry[:60])
+            if not looping(retry):
+                text = retry
         # Without timestamps Whisper sometimes returns only one of two phrases in a clip.
         if check and no_ts and self.sparse(text, speech_sec, lang):
             retry = run(False)

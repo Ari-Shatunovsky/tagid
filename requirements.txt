@@ -3,3 +3,4 @@ sounddevice
 numpy
 PySide6-Essentials>=6.8
 onnxruntime
+openvino-genai>=2026.5  # Intel GPUs (pulls openvino and openvino-tokenizers)

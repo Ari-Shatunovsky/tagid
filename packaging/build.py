@@ -5,8 +5,10 @@ r"""Build the portable Windows package: build\dist\Tagid\ (then packaging\instal
 Layout of the result:
     Tagid.exe            supervisor + app (windowed)
     TagidHotkey.exe      keyboard hook process (console build, started hidden)
-    _internal\               Python runtime, libraries, CUDA (cuBLAS) DLLs
-    models\                  int8 CTranslate2 models (base turbo + ivrit-ai turbo), ~1.6 GB
+    _internal\               Python runtime, libraries, CUDA (cuBLAS) DLLs, OpenVINO runtime,
+                             OpenCL.dll (Khronos ICD loader, preloaded by engine.py on Intel)
+    models\                  int8 models, downloaded on first run: CTranslate2 on NVIDIA,
+                             OpenVINO IR on Intel (engine.select picks the engine)
     config.json, sounds, hallucinations.txt, glossary.txt, logs\ (created at run)
 
 CUDA: cuBLAS 12 DLLs are taken from the CUDA Toolkit (CUDA_PATH_V12_x) - redistributable under
@@ -59,11 +61,17 @@ def main():
         shutil.copy2(cuda_bin() / d, DIST / "_internal" / "ctranslate2" / d)
     for f in DATA:
         shutil.copy2(ROOT / f, DIST / f)
+    shutil.copy2(ROOT / "packaging" / "OpenCL.dll", DIST / "_internal" / "OpenCL.dll")
 
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     cfg.update({
         "model_size": "models/whisper-large-v3-turbo-ct2-int8",
         "hebrew_model": "models/ivrit-whisper-large-v3-turbo-ct2-int8",
+        "backend": "auto",  # NVIDIA (CTranslate2) if present, else an Intel GPU (OpenVINO)
+        "ov_device": "auto",
+        "ov_model": "models/whisper-large-v3-turbo-ov-int8",
+        "ov_hebrew_model": "models/ivrit-whisper-large-v3-turbo-ov-int8",
+        "performance_mode": "auto",
         "device": "cuda",
         "compute_type": "auto",  # best the GPU supports: int8_float16 on RTX/GTX 16xx, int8 on GTX 10xx
         "keep_recordings": 0,

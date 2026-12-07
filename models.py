@@ -36,6 +36,29 @@ SOURCES = {
            ("ivrit-ai/whisper-large-v3-turbo-ct2", "ivrit-whisper-large-v3-turbo-ct2")],
 }
 CFG_KEY = {"base": "model_size", "he": "hebrew_model"}
+
+# OpenVINO (Intel GPU): our int8 IR export (optimum-intel), no official fallback.
+OV_FILES = ["config.json", "generation_config.json", "preprocessor_config.json",
+            "openvino_encoder_model.xml", "openvino_encoder_model.bin",
+            "openvino_decoder_model.xml", "openvino_decoder_model.bin",
+            "openvino_tokenizer.xml", "openvino_tokenizer.bin",
+            "openvino_detokenizer.xml", "openvino_detokenizer.bin"]
+OV_SOURCES = {
+    "base": [("{user}/whisper-large-v3-turbo-ov-int8", "whisper-large-v3-turbo-ov-int8")],
+    "he": [("{user}/ivrit-whisper-large-v3-turbo-ov-int8", "ivrit-whisper-large-v3-turbo-ov-int8")],
+}
+OV_CFG_KEY = {"base": "ov_model", "he": "ov_hebrew_model"}
+
+
+def tables(cfg: dict):
+    """(files, sources, cfg keys) for the engine chosen in cfg["_backend"] (engine.select)."""
+    if cfg.get("_backend") == "openvino":
+        return OV_FILES, OV_SOURCES, OV_CFG_KEY
+    return FILES, SOURCES, CFG_KEY
+
+
+def cfg_key(cfg: dict) -> dict:
+    return tables(cfg)[2]
 LABEL = {"base": "основная модель: русский и английский", "he": "модель для иврита"}
 
 
@@ -47,8 +70,8 @@ def models_dir() -> Path:
     return ROOT / "models"
 
 
-def _complete(d: Path, need_marker: bool) -> bool:
-    return all((d / f).is_file() for f in FILES) and (not need_marker or (d / MARKER).is_file())
+def _complete(d: Path, need_marker: bool, files=FILES) -> bool:
+    return all((d / f).is_file() for f in files) and (not need_marker or (d / MARKER).is_file())
 
 
 def roles(cfg: dict) -> list[str]:
@@ -59,18 +82,19 @@ def find(cfg: dict) -> dict[str, str | None]:
     """role -> local model folder, or None if it still has to be downloaded.
     A folder set in config.json wins (dev setup); a bare name like "large-v3-turbo" is left to
     faster-whisper's own cache."""
+    files, sources, keys = tables(cfg)
     out = {}
     for role in roles(cfg):
-        p = cfg.get(CFG_KEY[role]) or ""
+        p = cfg.get(keys[role]) or ""
         rp = resolve(p)
-        if rp and Path(rp).is_dir() and _complete(Path(rp), need_marker=False):
+        if rp and Path(rp).is_dir() and _complete(Path(rp), need_marker=False, files=files):
             out[role] = rp
             continue
-        if role == "base" and p and "/" not in p and "\\" not in p and not Path(rp).exists():
+        if role == "base" and files is FILES and p and "/" not in p and "\\" not in p and not Path(rp).exists():
             out[role] = p  # a faster-whisper model name (dev): cached by faster-whisper itself
             continue
-        out[role] = next((str(models_dir() / d) for _, d in SOURCES[role]
-                          if _complete(models_dir() / d, need_marker=True)), None)
+        out[role] = next((str(models_dir() / d) for _, d in sources[role]
+                          if _complete(models_dir() / d, need_marker=True, files=files)), None)
     return out
 
 
@@ -79,16 +103,16 @@ def _get(url: str, headers=None, timeout=30):
                                   timeout=timeout)
 
 
-def _listing(repo: str) -> dict[str, dict]:
+def _listing(repo: str, files=FILES) -> dict[str, dict]:
     """file -> {"size": int, "sha256": str | None} for the files we need."""
     with _get(f"{HUB}/api/models/{repo}/tree/main") as r:
         items = json.load(r)
     got = {i["path"]: {"size": i.get("size", 0), "sha256": (i.get("lfs") or {}).get("oid")}
            for i in items if i.get("type") == "file"}
-    missing = [f for f in FILES if f not in got]
+    missing = [f for f in files if f not in got]
     if missing:
         raise DownloadError(f"{repo}: no {', '.join(missing)}")
-    return {f: got[f] for f in FILES}
+    return {f: got[f] for f in files}
 
 
 class Downloader:
@@ -96,6 +120,7 @@ class Downloader:
 
     def __init__(self, cfg: dict, progress=None):
         self.user = (cfg.get("model_repo_user") or "").strip()
+        self.files, self.sources, _ = tables(cfg)
         self.need = [r for r, p in find(cfg).items() if p is None]
         self.progress = progress or (lambda *a: None)
         self.cancel = threading.Event()
@@ -103,7 +128,7 @@ class Downloader:
         self.total = 0
 
     def candidates(self, role):
-        for repo, d in SOURCES[role]:
+        for repo, d in self.sources[role]:
             if "{user}" in repo:
                 if not self.user:
                     continue
@@ -117,7 +142,7 @@ class Downloader:
             last = None
             for repo, d in self.candidates(role):
                 try:
-                    plan.append((role, repo, d, _listing(repo), i))
+                    plan.append((role, repo, d, _listing(repo, self.files), i))
                     break
                 except Exception as e:  # repo missing / Hub down - next source
                     log.warning("model source %s unavailable: %s", repo, e)
@@ -144,7 +169,7 @@ class Downloader:
                     raise DownloadError(f"загрузка прервалась ({e})")
                 log.warning("download from %s failed (%s) - trying %s", repo, e, alt[-1][0])
                 r2, d2 = alt[-1]
-                files2 = _listing(r2)
+                files2 = _listing(r2, self.files)
                 self.total += sum(f["size"] for f in files2.values())
                 self._fetch(r2, d2, files2, text)
 

@@ -14,6 +14,32 @@ log = logging.getLogger(__name__)
 
 
 def gpu_name() -> str:
+    """First NVIDIA GPU via NVML, else the first Intel display adapter (Intel GPU path); "" if none."""
+    return _nvidia_name() or _intel_adapter()
+
+
+def _intel_adapter() -> str:
+    """Display adapter names from user32 EnumDisplayDevicesW (cheap: no OpenVINO import)."""
+    class DISPLAY_DEVICEW(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_ulong), ("DeviceName", ctypes.c_wchar * 32),
+                    ("DeviceString", ctypes.c_wchar * 128), ("StateFlags", ctypes.c_ulong),
+                    ("DeviceID", ctypes.c_wchar * 128), ("DeviceKey", ctypes.c_wchar * 128)]
+    try:
+        i = 0
+        while i < 16:
+            d = DISPLAY_DEVICEW()
+            d.cb = ctypes.sizeof(d)
+            if not ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
+                break
+            if "intel" in d.DeviceString.lower():
+                return d.DeviceString.replace("(R)", "").replace("(TM)", "").strip()
+            i += 1
+    except Exception as e:
+        log.info("display adapter name unavailable: %s", e)
+    return ""
+
+
+def _nvidia_name() -> str:
     """First NVIDIA GPU via NVML (nvml.dll ships with the driver); "" if unavailable."""
     try:
         nvml = ctypes.WinDLL("nvml.dll")

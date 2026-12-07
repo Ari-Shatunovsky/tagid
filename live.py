@@ -79,7 +79,10 @@ class LiveSession:
     def __init__(self, tr: Transcriber, on_update=None, drafts: bool = True):
         self.tr = tr
         self.on_update = on_update
-        self.drafts = drafts
+        # Light mode (slow GPU, see Transcriber._self_check): no drafts and no per-segment
+        # checks while speaking - only the whole-utterance language, at most every few seconds.
+        self.light = bool(getattr(tr, "light", False))
+        self.drafts = drafts and not self.light
         self.vad = StreamingVAD()
         self.parts: list[np.ndarray] = []
         self.q: queue.Queue = queue.Queue()
@@ -210,7 +213,8 @@ class LiveSession:
         lid = self.lid
         if (lid and self.tr.lid_confident(lid[1], lid[2])
                 and lid[3] >= min(self.LID_TRUST_SEC, 0.9 * speech_sec)
-                and (speech_sec - lid[3] <= self.LID_STALE_OK_SEC or lid[3] >= self.LID_SETTLED_SEC)):
+                and (speech_sec - lid[3] <= self.LID_STALE_OK_SEC or lid[3] >= self.LID_SETTLED_SEC
+                     or self.light)):  # light mode: a new detection at release costs 1.3-2.7 s
             return lid[0], lid[1], "early"
         return None
 
@@ -651,9 +655,16 @@ class LiveSession:
         return tuple((b["chunks"][0]["start"], b["chunks"][-1]["end"], b["lang"]) for b in blocks)
 
     # ------------------------------------------------------------- background
+    LIGHT_LID_FIRST_SEC = 2.5   # light mode: first detection after this much speech...
+    LIGHT_LID_EVERY_SEC = 4.0   # ...then again after this much more, until settled
+
     def _need_lid(self, sec: float) -> bool:
         if self.forced:
             return False
+        if self.light:
+            if self.lid is None:
+                return sec >= self.LIGHT_LID_FIRST_SEC
+            return self.lid[3] < self.LID_SETTLED_SEC and sec - self.lid[3] >= self.LIGHT_LID_EVERY_SEC
         if self.lid is None:
             return True
         seen = self.lid[3]
@@ -723,6 +734,8 @@ class LiveSession:
                         self.lid = (lang, p, raw, sec)
                         self._notify(lang=lang)
                         continue
+                if self.light:
+                    continue  # nothing else while speaking: each job costs 1.3-2.7 s here
                 # 2) language of one newly closed segment
                 blocks = None
                 audio = self.audio()
@@ -804,7 +817,7 @@ class LiveSession:
         if speech_sec >= 1.0:
             audio = self.audio()
             segs = self._segments(self.vad.speech_probs(), len(audio))
-            if not self.forced:
+            if not self.forced and not self.light:
                 if speech_sec >= self.SEG_MIN_SEC + self.MINORITY_MIN_SEC:
                     self._update_seg_lids(audio, segs, closed_all=True, final=True)
                 self._finishing = True
