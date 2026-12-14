@@ -28,7 +28,7 @@ app = Analysis(
     binaries=collect_dynamic_libs("ctranslate2") + ov_bins,
     datas=collect_data_files("faster_whisper") + ov_datas,  # Silero VAD onnx
     hiddenimports=["main", "launcher", "transcriber", "live", "vad_stream", "cleanup", "models",
-                   "onboarding", "updates", "feedback", "usage", "version", "sysinfo",
+                   "onboarding", "instance", "updates", "feedback", "usage", "version", "sysinfo",
                    "engine", "ov_whisper", "ov_mel", "openvino", "openvino_genai",
                    "openvino_tokenizers"],  # GenAI imports it for the extension dll path
     excludes=["tkinter", "torch", "matplotlib", "IPython", "pytest", "wcpp",
